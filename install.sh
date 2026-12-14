@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AnyTLS Easy / Bash. First run: automatic public-IP deployment; reruns: status.
+# AnyTLS Easy / Bash. Default: local IP certificate, no inbound HTTP(S) challenge.
 # Stage the entire body first: /dev/fd/N (process substitution) is not seekable.
 set +x +v
 set -eu
@@ -28,7 +28,7 @@ readonly APP=$ROOT/anytls.sh BIN=$ROOT/sing-box META=$ROOT/node.conf LINK=/usr/l
 readonly SD=/etc/systemd/system/anytls-easy.service RC=/etc/init.d/anytls-easy
 readonly VERSION=1.14.9
 HOST= SNI= PORT=random AUTO_PORT=0 LISTEN= CERT= KEY= CA= EMAIL= ARCHIVE= ACME=0 INIT= UNIT=
-CHALLENGE=auto SELF=0
+CHALLENGE=auto SELF=0 COMPAT=0
 TMP= PHASE= made_unit=0 made_seed=0 made_user=0 made_link=0
 err() { printf '错误：%s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
@@ -40,18 +40,19 @@ require() {
 help_text() {
     cat <<'HELP'
 AnyTLS Easy · Bash
-  bash install.sh                                     首次自动安装，已安装则只查状态
-  bash install.sh auto [公网IP] [--challenge 80|443]   IP 证书，自动续期
-  bash install.sh auto --self-signed                  自签 IP 证书，客户端需信任证书
+  bash install.sh                                     自动安装：本地生成 IP 证书，不占用 80/443
+  bash install.sh auto [IP] [--port 8443]             指定地址或端口；省略则自动选择
+  bash install.sh auto --strict                       本地 IP 证书，客户端须单独信任公有证书
+  bash install.sh auto --acme [--challenge 80|443]    可选：公信证书，需要公网验证端口
   bash install.sh menu                                手动配置或管理菜单
   bash install.sh install vpn.example.org --acme       域名模式
   bash install.sh install HOST --cert FILE --key FILE   使用现有证书
-  bash install.sh --ssh user@server [--identity FILE] [--ssh-port 22] install HOST --acme
+  bash install.sh --ssh user@server [--identity FILE] [--ssh-port 22] auto
   bash install.sh deps                                 显式安装系统依赖
   anytls [status | restart | rotate --yes | uninstall --yes]
 端口：默认从 TCP 10000–29999 随机选择空闲端口；可用 --port 9443 指定，或 --port random 随机。
 安装选项：--sni 域名 --listen 监听IP --email 邮箱 --ca-file 路径 --archive 发行包
-默认公网 IP 证书使用 Let's Encrypt，请确保 TCP 80 或 443 可用，云安全组放行选定的服务端口。
+默认 IP 直连链接跳过服务器证书验证，有中间人风险；使用 --strict 可保留客户端校验。
 安装后自动设置开机启动。新链接只向交互终端显示一次；不接管已存在的服务。
 HELP
 }
@@ -279,21 +280,27 @@ choose_challenge() {
     else say "申请及续期验证使用 TCP $CHALLENGE，请保持公网可达。"; fi
 }
 auto_args() {
-    local addr='' mode=--acme
+    local addr='' mode='' requested=''
     if (($#)) && [[ $1 != --* ]]; then addr=$1; shift; fi
     local -a opts=()
     while (($#)); do
         case $1 in
-            --self-signed) mode=--self-signed; shift; continue;;
-            --port|--archive|--challenge|--listen|--email) opts+=("$1" "${2:?}"); shift 2;;
-            *) err 'auto 支持 [IP]、--port、--challenge、--self-signed、--archive、--listen 和 --email。';;
+            --strict|--self-signed) requested=--self-signed; shift;;
+            --acme) requested=--acme; shift;;
+            --challenge|--email) requested=--acme; opts+=("$1" "${2:?}"); shift 2;;
+            --port|--archive|--listen) opts+=("$1" "${2:?}"); shift 2; continue;;
+            *) err 'auto 支持 [IP]、--port、--strict、--acme、--challenge、--archive、--listen 和 --email。';;
         esac
+        [[ -z $mode || $mode == "$requested" ]] || err '不能混用本地自签和 ACME。'
+        mode=$requested
     done
     if [[ -z $addr ]]; then addr=$(detect_ip); fi
     is_ip "$addr" || err 'auto 只接受 IP 地址，域名请使用 install。'
     if [[ $mode == --acme ]]; then public_ip "$addr" || err '公共 IP 证书需要可路由的公网地址。'; fi
     say "AnyTLS 直连 IP：$addr"
-    ARGS=("$addr" "$mode" "${opts[@]}")
+    ARGS=("$addr")
+    if [[ -n $mode ]]; then ARGS+=("$mode"); fi
+    ARGS+=("${opts[@]}")
 }
 file_arg() {
     local p
@@ -339,7 +346,7 @@ parse_install() {
     while (($#)); do
         case "$1" in
             --acme) ACME=1; shift; continue;;
-            --self-signed) SELF=1; shift; continue;;
+            --strict|--self-signed) SELF=1; shift; continue;;
             --challenge) CHALLENGE=${2:?};;
             --port) PORT=${2:?};; --listen) LISTEN=${2:?};; --sni) SNI=${2:?};;
             --cert) CERT=${2:?};; --key) KEY=${2:?};; --ca-file) CA=${2:?};;
@@ -349,6 +356,12 @@ parse_install() {
         shift 2
     done
     SNI=${SNI:-$HOST}
+    # Only new bare-IP installs use the direct-import policy. Never downgrade
+    # a supplied certificate, an ACME request or a legacy strict node.
+    if ((!ACME && !SELF)) && [[ -z $CERT$KEY$CA$EMAIL && $CHALLENGE == auto && $HOST == "$SNI" ]] && is_ip "$HOST"; then
+        SELF=1
+        COMPAT=1
+    fi
     if [[ -z $LISTEN ]]; then LISTEN=0.0.0.0; if [[ $HOST == *:* ]]; then LISTEN=::; fi; fi
     if [[ $PORT == random ]]; then AUTO_PORT=1; choose_tcp; fi
     validate_names
@@ -369,6 +382,8 @@ parse_install() {
         [[ -z $CERT$KEY$CA$EMAIL && $CHALLENGE == auto && $SNI == "$HOST" ]] && is_ip "$HOST" ||
             err '自签模式须使用 IP，不能混用 ACME 配置或其他证书。'
         CERT=$ROOT/ip.crt; KEY=$ROOT/ip.key; CA=$CERT
+        say '在本机生成 IP 证书，不申请 ACME，不检查或占用入站 80/443。'
+        if ((COMPAT)); then say '注意：默认导入链接启用 TLS，但客户端不验证服务器身份。'; fi
     else
         [[ -z $EMAIL && $CHALLENGE == auto ]] || err '--email、--challenge 仅用于 ACME。'
         if [[ -z $CERT$KEY ]]; then
@@ -392,23 +407,30 @@ make_ip_certificate() {
     chmod 644 "$CERT"
 }
 write_meta() {
-    printf '%s\n' 'anytls-bash-v2' "$INIT" "$HOST" "$PORT" "$LISTEN" "$SNI" "$ACME" "$CERT" "$KEY" "$CA" "$EMAIL" "$CHALLENGE" "$SELF" >"$META"
+    printf '%s\n' 'anytls-bash-v3' "$INIT" "$HOST" "$PORT" "$LISTEN" "$SNI" "$ACME" "$CERT" "$KEY" "$CA" "$EMAIL" "$CHALLENGE" "$SELF" "$COMPAT" >"$META"
     chmod 644 "$META"
 }
 read_meta() {
     local -a m
     [[ ! -L $ROOT && -f $META && ! -L $META && -f $APP ]] || err '未发现 Bash 版 AnyTLS。'
     mapfile -t m <"$META"
+    COMPAT=0
     if [[ ${#m[@]} == 11 && ${m[0]} == anytls-bash-v1 ]]; then
         CHALLENGE=80; SELF=0
-    elif [[ ${#m[@]} == 13 && ${m[0]} == anytls-bash-v2 ]]; then
+    elif [[ ( ${#m[@]} == 13 && ${m[0]} == anytls-bash-v2 ) || ( ${#m[@]} == 14 && ${m[0]} == anytls-bash-v3 ) ]]; then
         CHALLENGE=${m[11]}; SELF=${m[12]}
         [[ $SELF =~ ^[01]$ && $CHALLENGE =~ ^(auto|80|443|both)$ ]] || err '证书模式无效。'
+        if [[ ${m[0]} == anytls-bash-v3 ]]; then COMPAT=${m[13]}; fi
+        [[ $COMPAT =~ ^[01]$ ]] || err '链接校验选项无效。'
     else err '现有节点不属于本工具。'; fi
     if [[ -n $INIT && $INIT != "${m[1]}" ]]; then err '系统初始化方式已更改。'; fi
     INIT=${m[1]}; HOST=${m[2]}; PORT=${m[3]}; LISTEN=${m[4]}; SNI=${m[5]}
     ACME=${m[6]}; CERT=${m[7]}; KEY=${m[8]}; CA=${m[9]}; EMAIL=${m[10]}
     validate_names
+    if ((COMPAT)); then
+        [[ $ACME == 0 && $SELF == 1 && $HOST == "$SNI" && $CERT == "$ROOT/ip.crt" && $KEY == "$ROOT/ip.key" ]] &&
+            is_ip "$HOST" || err '仅允许本地自签 IP 节点使用兼容链接。'
+    fi
 }
 
 # Only system credentials hold random seed material. No secret is an argument to a program.
@@ -564,18 +586,21 @@ health() {
         fi
         sleep 1
     done
-    err '未通过启动或认证检查。请核对 TLS 证书、地址以及 ACME 验证端口的公网可达性；不会自动关闭证书校验。'
+    if ((ACME)); then err '未通过 ACME 节点检查，请核对验证端口、证书和地址。'; fi
+    err '未通过本机 TLS、AnyTLS 身份认证或自启检查，请核对监听地址、证书和系统服务。'
 }
 show_new() {
     local addr=$HOST
     if [[ $addr == *:* ]]; then addr="[$addr]"; fi
     say "请在云安全组及防火墙放行 TCP $PORT；本机自检不代表公网可达。"
-    if ((SELF)); then
+    if ((COMPAT)); then
+        say "兼容链接不校验服务器身份，存在中间人风险。需严格校验时请在客户端信任 $CERT 并关闭跳过验证。"
+    elif ((SELF)); then
         say "自签模式：必须把服务器公有证书 $CERT 导入客户端，切勿传输私钥。"
     elif [[ -n $CA ]]; then say '使用私有 CA 时，客户端也要信任该 CA。'; fi
     printf '\n请复制并安全保存原生链接（包含新密码，仅显示一次）：\n' >/dev/tty
-    printf 'anytls://%s@%s:%s/?security=tls&sni=%s&insecure=0&allowInsecure=0#AnyTLS-v2\n' \
-        "$PASS" "$addr" "$PORT" "${SNI//:/%3A}" >/dev/tty
+    printf 'anytls://%s@%s:%s/?security=tls&sni=%s&insecure=%s&allowInsecure=%s#AnyTLS-v2\n' \
+        "$PASS" "$addr" "$PORT" "${SNI//:/%3A}" "$COMPAT" "$COMPAT" >/dev/tty
     unset PASS
 }
 
@@ -702,10 +727,13 @@ interactive() {
         read -r -p 'TCP 端口 [回车随机 10000–29999]: ' p </dev/tty
         read -r -p "证书域名 / SNI [${h}]: " s </dev/tty
         ARGS=("$h" --port "${p:-random}" --sni "${s:-$h}")
-        read -r -p '证书方式：1 ACME；2 已有证书；3 自签 IP 证书 [1]: ' choice </dev/tty
-        case ${choice:-1} in
+        local default=2
+        if is_ip "$h" && [[ ${s:-$h} == "$h" ]]; then default=3; fi
+        read -r -p "证书：1 ACME；2 已有证书；3 IP 自签直连；4 IP 自签严格校验 [$default]: " choice </dev/tty
+        case ${choice:-$default} in
             1) ARGS+=(--acme);;
-            3) ARGS+=(--self-signed);;
+            3) is_ip "$h" && [[ ${s:-$h} == "$h" ]] || err '自签直连需要 IP 地址。';;
+            4) ARGS+=(--strict);;
             2) read -r -p '证书链绝对路径 [留空使用 certbot 目录]: ' crt </dev/tty
                if [[ -n $crt ]]; then
                    read -r -p '私钥绝对路径: ' key </dev/tty
@@ -758,6 +786,7 @@ main() {
     case $ACTION in
         status)
             say "AnyTLS v2 · $HOST:$PORT · SNI $SNI · $INIT"
+            if ((COMPAT)); then say '本地 IP 自签证书，导入链接不校验服务器身份。'; fi
             active && enabled || err '服务未运行或未开机自启。'
             say '运行中，已开机自启。';;
         restart) svc restart; active || err '重启失败。'; say '重启完成。';;
