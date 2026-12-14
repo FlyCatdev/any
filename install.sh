@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AnyTLS Easy / Bash. Run this file, or: bash <(wget -qO- "$URL")
+# AnyTLS Easy / Bash. First run: automatic public-IP deployment; reruns: status.
 # Stage the entire body first: /dev/fd/N (process substitution) is not seekable.
 set +x +v
 set -eu
@@ -28,6 +28,7 @@ readonly APP=$ROOT/anytls.sh BIN=$ROOT/sing-box META=$ROOT/node.conf LINK=/usr/l
 readonly SD=/etc/systemd/system/anytls-easy.service RC=/etc/init.d/anytls-easy
 readonly VERSION=1.14.9
 HOST= SNI= PORT=random AUTO_PORT=0 LISTEN= CERT= KEY= CA= EMAIL= ARCHIVE= ACME=0 INIT= UNIT=
+CHALLENGE=auto SELF=0
 TMP= PHASE= made_unit=0 made_seed=0 made_user=0 made_link=0
 err() { printf '错误：%s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
@@ -39,14 +40,18 @@ require() {
 help_text() {
     cat <<'HELP'
 AnyTLS Easy · Bash
-  bash install.sh                                     中文交互菜单
-  bash install.sh install vpn.example.org --acme       内置 ACME，使用 TCP 80
+  bash install.sh                                     首次自动安装，已安装则只查状态
+  bash install.sh auto [公网IP] [--challenge 80|443]   IP 证书，自动续期
+  bash install.sh auto --self-signed                  自签 IP 证书，客户端需信任证书
+  bash install.sh menu                                手动配置或管理菜单
+  bash install.sh install vpn.example.org --acme       域名模式
   bash install.sh install HOST --cert FILE --key FILE   使用现有证书
   bash install.sh --ssh user@server [--identity FILE] [--ssh-port 22] install HOST --acme
   bash install.sh deps                                 显式安装系统依赖
-  anytls status | restart | rotate --yes | uninstall --yes
+  anytls [status | restart | rotate --yes | uninstall --yes]
 端口：默认从 TCP 10000–29999 随机选择空闲端口；可用 --port 9443 指定，或 --port random 随机。
 安装选项：--sni 域名 --listen 监听IP --email 邮箱 --ca-file 路径 --archive 发行包
+默认公网 IP 证书使用 Let's Encrypt，请确保 TCP 80 或 443 可用，云安全组放行选定的服务端口。
 安装后自动设置开机启动。新链接只向交互终端显示一次；不接管已存在的服务。
 HELP
 }
@@ -84,12 +89,28 @@ remote() {
 
 dependencies() {
     if command -v apt-get >/dev/null; then
-        apt-get update && apt-get install -y bash openssl ca-certificates curl tar gzip coreutils util-linux iproute2 gawk
+        export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+        apt-get update && apt-get install -y --no-install-recommends bash openssl ca-certificates curl tar gzip coreutils util-linux iproute2 gawk diffutils
     elif command -v apk >/dev/null; then
-        apk add --no-cache bash openssl ca-certificates curl tar gzip coreutils util-linux iproute2 gawk su-exec
+        apk add --no-cache bash openssl ca-certificates curl tar gzip coreutils util-linux iproute2 gawk su-exec diffutils
     elif command -v dnf >/dev/null; then
-        dnf install -y bash openssl ca-certificates curl tar gzip coreutils util-linux iproute gawk
+        dnf install -y bash openssl ca-certificates curl tar gzip coreutils util-linux iproute gawk diffutils
     else err '请安装 Bash、OpenSSL、CA、curl 或 wget、tar、gzip、coreutils、flock 和 ss。'; fi
+}
+ensure_auto_deps() {
+    local cmd missing=0
+    local -a needed=(openssl sha256sum awk od timeout flock stat mktemp readlink cmp ss ip install tar gzip)
+    if [[ -f /etc/alpine-release ]]; then needed+=(su-exec); fi
+    for cmd in "${needed[@]}"; do
+        command -v "$cmd" >/dev/null || missing=1
+    done
+    command -v curl >/dev/null || command -v wget >/dev/null || missing=1
+    [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt || -s /etc/ssl/cert.pem ]] || missing=1
+    if ((missing)); then
+        say '缺少运行依赖，正在通过系统包管理器安装。'
+        dependencies || err '依赖安装失败。请检查系统软件源。'
+    fi
+    require "${needed[@]}"
 }
 
 arch_info() {
@@ -113,9 +134,7 @@ fetch_core() {
     if [[ -n $ARCHIVE ]]; then
         [[ -f $ARCHIVE ]] || err '离线包不是普通文件。'
         cp -- "$ARCHIVE" "$a"
-    elif command -v curl >/dev/null; then
-        curl -q -fLsS --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 240 -o "$a" "$url"
-    else
+    elif ! command -v curl >/dev/null || ! curl -q -fLsS --proto '=https' --proto-redir '=https' --retry 1 --connect-timeout 12 --max-time 180 -o "$a" "$url"; then
         require wget
         wget -q -T 60 -t 3 -O "$a" "$url"
     fi
@@ -175,6 +194,107 @@ valid_name() {
     fi
     return 0
 }
+is_ip() {
+    [[ $1 == *:* || $1 =~ ^[0-9.]+$ ]] && valid_name "$1"
+}
+public_ip() {
+    local ip=${1,,} a b c d
+    is_ip "$ip" || return 1
+    if [[ $ip == *:* ]]; then
+        [[ $ip =~ ^[23][a-f0-9]{3}: && ! $ip =~ ^(2001:0?db8:|2001:0:|2002:|3fff:) ]]
+        return
+    fi
+    IFS=. read -r a b c d <<< "$ip"
+    (( a>0 && a<224 && a!=10 && a!=127 &&
+       !(a==100 && b>=64 && b<=127) && !(a==169 && b==254) &&
+       !(a==172 && b>=16 && b<=31) && !(a==192 && b==168) &&
+       !(a==192 && b==0 && (c==0 || c==2)) && !(a==192 && b==88 && c==99) &&
+       !(a==198 && (b==18 || b==19 || (b==51 && c==100))) &&
+       !(a==203 && b==0 && c==113) ))
+}
+ip_echo() {
+    local url=$1
+    if command -v curl >/dev/null; then
+        curl -q -4fsS --noproxy '*' --proto '=https' --connect-timeout 3 --max-time 6 --max-filesize 128 "$url" 2>/dev/null
+    else
+        timeout 7 wget -4 -Y off -q -T 5 -t 1 -O- "$url" 2>/dev/null | head -c 128
+    fi
+}
+detect_ip() {
+    local v p endpoint answer first='' second='' ssh_host='' primary='' _item
+    local -a ips=()
+    if [[ -n ${SSH_CONNECTION:-} ]]; then
+        read -r _item _item ssh_host _item <<< "$SSH_CONNECTION"
+    fi
+    for v in 4 6; do
+        ips=()
+        while IFS= read -r p; do
+            if public_ip "$p"; then
+                if [[ $p == "$ssh_host" ]]; then printf '%s\n' "$p"; return 0; fi
+                ips+=("$p")
+            fi
+        done < <(ip -o "-$v" addr show scope global | awk '!/ tentative | deprecated | temporary / {sub(/\/.*/,"",$4);print $4}')
+        if ((${#ips[@]}==1)); then printf '%s\n' "${ips[0]}"; return 0; fi
+        if ((${#ips[@]}>1)); then
+            primary=$(ip "-$v" route get "$([[ $v == 4 ]] && echo 1.1.1.1 || echo 2606:4700:4700::1111)" 2>/dev/null |
+                awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1);exit}}') || primary=''
+            for p in "${ips[@]}"; do
+                if [[ $p == "$primary" ]]; then printf '%s\n' "$p"; return 0; fi
+            done
+        fi
+        if [[ $v == 4 ]]; then
+            # One-to-one NAT: require two independent HTTPS replies to agree.
+            for endpoint in https://checkip.amazonaws.com https://api.ipify.org https://ipv4.icanhazip.com; do
+                answer=$(ip_echo "$endpoint") || continue
+                answer=${answer%$'\r'}
+                [[ $answer != *:* ]] && public_ip "$answer" || continue
+                if [[ $answer == "$first" ]]; then printf '%s\n' "$answer"; return 0; fi
+                if [[ -n $first ]]; then
+                    if [[ $second == "$answer" ]]; then printf '%s\n' "$answer"; return 0; fi
+                    second=$answer
+                else first=$answer; fi
+            done
+        fi
+    done
+    err '无法可靠识别公网 IP；可用 bash install.sh auto 公网IP 显式指定。'
+}
+choose_challenge() {
+    local busy h=0 t=0
+    busy=$(ss -Hlnt 'sport = :80') || err '无法检查 TCP 80。'
+    if [[ -z $busy && $PORT != 80 ]]; then h=1; fi
+    busy=$(ss -Hlnt 'sport = :443') || err '无法检查 TCP 443。'
+    if [[ -z $busy && $PORT != 443 ]]; then t=1; fi
+    case $CHALLENGE in
+        auto)
+            if ((h && t)); then CHALLENGE=both
+            elif ((h)); then CHALLENGE=80
+            elif ((t)); then CHALLENGE=443
+            else err 'TCP 80 和 443 都不可用。不会停止现有服务；可用 auto --self-signed 或自备证书。'; fi;;
+        80) ((h)) || err 'TCP 80 正在使用。';;
+        443) ((t)) || err 'TCP 443 正在使用。';;
+        *) err '--challenge 仅支持 80 或 443。';;
+    esac
+    if [[ $CHALLENGE == both ]]; then
+        say 'ACME 自动选择 HTTP-01 或 TLS-ALPN-01，请确保 TCP 80 或 443 公网可达。'
+    else say "申请及续期验证使用 TCP $CHALLENGE，请保持公网可达。"; fi
+}
+auto_args() {
+    local addr='' mode=--acme
+    if (($#)) && [[ $1 != --* ]]; then addr=$1; shift; fi
+    local -a opts=()
+    while (($#)); do
+        case $1 in
+            --self-signed) mode=--self-signed; shift; continue;;
+            --port|--archive|--challenge|--listen|--email) opts+=("$1" "${2:?}"); shift 2;;
+            *) err 'auto 支持 [IP]、--port、--challenge、--self-signed、--archive、--listen 和 --email。';;
+        esac
+    done
+    if [[ -z $addr ]]; then addr=$(detect_ip); fi
+    is_ip "$addr" || err 'auto 只接受 IP 地址，域名请使用 install。'
+    if [[ $mode == --acme ]]; then public_ip "$addr" || err '公共 IP 证书需要可路由的公网地址。'; fi
+    say "AnyTLS 直连 IP：$addr"
+    ARGS=("$addr" "$mode" "${opts[@]}")
+}
 file_arg() {
     local p
     [[ $1 =~ ^/[a-zA-Z0-9_./@+-]+$ && -f $1 && -r $1 ]] || err '请使用可读的 PEM 绝对路径，不要包含空格。'
@@ -219,6 +339,8 @@ parse_install() {
     while (($#)); do
         case "$1" in
             --acme) ACME=1; shift; continue;;
+            --self-signed) SELF=1; shift; continue;;
+            --challenge) CHALLENGE=${2:?};;
             --port) PORT=${2:?};; --listen) LISTEN=${2:?};; --sni) SNI=${2:?};;
             --cert) CERT=${2:?};; --key) KEY=${2:?};; --ca-file) CA=${2:?};;
             --email) EMAIL=${2:?};; --archive) ARCHIVE=${2:?};;
@@ -233,12 +355,22 @@ parse_install() {
     if [[ $INIT == openrc ]] && ((PORT < 1024)); then err 'OpenRC 请选择 1024 以上端口。'; fi
     free_tcp "$PORT"
     if ((ACME)); then
-        [[ $INIT == systemd && -z $CERT$KEY$CA && $SNI == *.* && $SNI =~ [a-zA-Z] && $PORT != 80 ]] ||
-            err 'ACME 需要 systemd 和公网域名；不能同时使用已有证书。'
-        free_tcp 80
-        say '将使用内置 ACME。域名须直接指向本机，并保持公网 TCP 80 可访问。'
+        [[ $INIT == systemd && -z $CERT$KEY$CA && $SELF == 0 ]] ||
+            err '内置 ACME 需要 systemd，且不可同时指定已有或自签证书。OpenRC 可用 auto --self-signed。'
+        if is_ip "$SNI"; then
+            public_ip "$SNI" || err '公共 IP 证书需要公网地址。'
+            say '使用内置 ACME 申请并续期短期 IP 证书（无需域名）。'
+        else
+            [[ $SNI == *.* ]] || err 'ACME 需要公网域名或 IP。'
+            if [[ $CHALLENGE == auto ]]; then CHALLENGE=80; fi
+        fi
+        choose_challenge
+    elif ((SELF)); then
+        [[ -z $CERT$KEY$CA$EMAIL && $CHALLENGE == auto && $SNI == "$HOST" ]] && is_ip "$HOST" ||
+            err '自签模式须使用 IP，不能混用 ACME 配置或其他证书。'
+        CERT=$ROOT/ip.crt; KEY=$ROOT/ip.key; CA=$CERT
     else
-        [[ -z $EMAIL ]] || err '--email 仅用于 ACME。'
+        [[ -z $EMAIL && $CHALLENGE == auto ]] || err '--email、--challenge 仅用于 ACME。'
         if [[ -z $CERT$KEY ]]; then
             CERT=/etc/letsencrypt/live/$SNI/fullchain.pem
             KEY=/etc/letsencrypt/live/$SNI/privkey.pem
@@ -251,15 +383,28 @@ parse_install() {
     fi
 }
 
+make_ip_certificate() {
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -days 365 -subj '/CN=AnyTLS-IP' -addext "subjectAltName=IP:$HOST" \
+        -addext 'basicConstraints=critical,CA:FALSE' -addext 'extendedKeyUsage=serverAuth' \
+        -keyout "$KEY" -out "$CERT" >/dev/null 2>&1 || err '生成本机 IP 证书失败。'
+    chmod 600 "$KEY"
+    chmod 644 "$CERT"
+}
 write_meta() {
-    printf '%s\n' 'anytls-bash-v1' "$INIT" "$HOST" "$PORT" "$LISTEN" "$SNI" "$ACME" "$CERT" "$KEY" "$CA" "$EMAIL" >"$META"
+    printf '%s\n' 'anytls-bash-v2' "$INIT" "$HOST" "$PORT" "$LISTEN" "$SNI" "$ACME" "$CERT" "$KEY" "$CA" "$EMAIL" "$CHALLENGE" "$SELF" >"$META"
     chmod 644 "$META"
 }
 read_meta() {
     local -a m
     [[ ! -L $ROOT && -f $META && ! -L $META && -f $APP ]] || err '未发现 Bash 版 AnyTLS。'
     mapfile -t m <"$META"
-    [[ ${#m[@]} == 11 && ${m[0]} == anytls-bash-v1 ]] || err '现有节点不属于本工具。'
+    if [[ ${#m[@]} == 11 && ${m[0]} == anytls-bash-v1 ]]; then
+        CHALLENGE=80; SELF=0
+    elif [[ ${#m[@]} == 13 && ${m[0]} == anytls-bash-v2 ]]; then
+        CHALLENGE=${m[11]}; SELF=${m[12]}
+        [[ $SELF =~ ^[01]$ && $CHALLENGE =~ ^(auto|80|443|both)$ ]] || err '证书模式无效。'
+    else err '现有节点不属于本工具。'; fi
     if [[ -n $INIT && $INIT != "${m[1]}" ]]; then err '系统初始化方式已更改。'; fi
     INIT=${m[1]}; HOST=${m[2]}; PORT=${m[3]}; LISTEN=${m[4]}; SNI=${m[5]}
     ACME=${m[6]}; CERT=${m[7]}; KEY=${m[8]}; CA=${m[9]}; EMAIL=${m[10]}
@@ -284,7 +429,15 @@ config() {
     printf '{"log":{"level":"error"},"dns":{"servers":[{"type":"local","tag":"local"}]},'
     printf '"inbounds":[{"type":"anytls","listen":"%s","listen_port":%s,"users":[{"name":"primary","password":"%s"}],"tls":{"enabled":true,"min_version":"1.2"' "$LISTEN" "$PORT" "$PASS"
     if ((ACME)); then
-        printf ',"certificate_provider":"auto"}}],"certificate_providers":[{"type":"acme","tag":"auto","provider":"letsencrypt","data_directory":"/var/lib/anytls-easy/acme","disable_tls_alpn_challenge":true,"domain":["%s"]' "$SNI"
+        printf ',"certificate_provider":"auto"}}],"certificate_providers":[{"type":"acme","tag":"auto","provider":"letsencrypt","data_directory":"/var/lib/anytls-easy/acme","domain":["%s"]' "$SNI"
+        if is_ip "$SNI"; then
+            printf ',"profile":"shortlived","default_server_name":"%s"' "$SNI"
+        fi
+        case "$CHALLENGE" in
+            443) printf ',"disable_http_challenge":true';;
+            both) :;;
+            *) printf ',"disable_tls_alpn_challenge":true';;
+        esac
         if [[ -n $EMAIL ]]; then printf ',"email":"%s"' "$EMAIL"; fi
         printf '}],'
     elif [[ $INIT == openrc ]]; then
@@ -373,10 +526,10 @@ SD_END
 
 # Send only the v2 settings and heartbeat. Parse frame sizes, not text in padding.
 verify_v2() {
-    local addr=$LISTEN ok='' opts=(-quiet -verify_return_error -servername "$SNI")
+    local addr=$LISTEN ok='' opts=(-quiet -verify_return_error)
     case $addr in 0.0.0.0) addr=127.0.0.1;; ::) addr=::1;; esac
     if [[ $addr == *:* ]]; then addr="[$addr]"; fi
-    if [[ $SNI == *:* || $SNI =~ ^[0-9.]+$ ]]; then opts+=(-verify_ip "$SNI"); else opts+=(-verify_hostname "$SNI"); fi
+    if is_ip "$SNI"; then opts+=(-noservername -verify_ip "$SNI"); else opts+=(-servername "$SNI" -verify_hostname "$SNI"); fi
     if [[ -n $CA ]]; then opts+=(-CAfile "$CA"); fi
     ok=$(
         {
@@ -411,16 +564,18 @@ health() {
         fi
         sleep 1
     done
-    err '未通过启动或认证检查。请检查证书、SNI、DNS 解析以及 ACME 的 TCP 80。'
+    err '未通过启动或认证检查。请核对 TLS 证书、地址以及 ACME 验证端口的公网可达性；不会自动关闭证书校验。'
 }
 show_new() {
     local addr=$HOST
     if [[ $addr == *:* ]]; then addr="[$addr]"; fi
     say "请在云安全组及防火墙放行 TCP $PORT；本机自检不代表公网可达。"
-    if [[ -n $CA ]]; then say '使用私有 CA 时，客户端也要信任该 CA。'; fi
+    if ((SELF)); then
+        say "自签模式：必须把服务器公有证书 $CERT 导入客户端，切勿传输私钥。"
+    elif [[ -n $CA ]]; then say '使用私有 CA 时，客户端也要信任该 CA。'; fi
     printf '\n请复制并安全保存原生链接（包含新密码，仅显示一次）：\n' >/dev/tty
     printf 'anytls://%s@%s:%s/?security=tls&sni=%s&insecure=0&allowInsecure=0#AnyTLS-v2\n' \
-        "$PASS" "$addr" "$PORT" "$SNI" >/dev/tty
+        "$PASS" "$addr" "$PORT" "${SNI//:/%3A}" >/dev/tty
     unset PASS
 }
 
@@ -436,7 +591,7 @@ cleanup() {
         if ((made_user)); then deluser "$USERNAME_AT" >/dev/null; fi
         if ((made_link)); then rm -f -- "$LINK"; fi
         if ((made_seed)); then rm -f -- "$SEED"; fi
-        rm -f -- "$APP" "$BIN" "$META"
+        rm -f -- "$APP" "$BIN" "$META" "$ROOT/ip.crt" "$ROOT/ip.key"
         rmdir -- "$ROOT"
         say '安装未完成，已回收本次新增的服务和文件。' >&2
     elif [[ $PHASE == rotate ]]; then
@@ -478,6 +633,7 @@ install_node() {
     PHASE=install
     install -m 755 "$TMP/core" "$BIN"
     install -m 755 "${BASH_SOURCE[0]}" "$APP"
+    if ((SELF)); then make_ip_certificate; fi
     write_meta
     made_seed=1; new_seed "$SEED"; use_seed "$SEED"
     config check | "$BIN" check -c stdin >/dev/null 2>&1 || err '内核配置未通过校验，请检查证书、私钥和版本。'
@@ -520,6 +676,7 @@ uninstall_node() {
     rm -f -- "$UNIT" "$LINK"
     reload_manager
     if [[ $INIT == openrc ]]; then deluser "$USERNAME_AT"; fi
+    if ((SELF)); then rm -f -- "$ROOT/ip.crt" "$ROOT/ip.key"; fi
     rm -f -- "$SEED" "$META" "$BIN" "$APP"
     rmdir "$ROOT"
     say '已卸载本工具的服务和登录凭据，保留外部证书及可能存在的 ACME 缓存。'
@@ -545,9 +702,10 @@ interactive() {
         read -r -p 'TCP 端口 [回车随机 10000–29999]: ' p </dev/tty
         read -r -p "证书域名 / SNI [${h}]: " s </dev/tty
         ARGS=("$h" --port "${p:-random}" --sni "${s:-$h}")
-        read -r -p '证书方式：1 自动 ACME (公网 TCP 80)；2 已有证书 [1]: ' choice </dev/tty
+        read -r -p '证书方式：1 ACME；2 已有证书；3 自签 IP 证书 [1]: ' choice </dev/tty
         case ${choice:-1} in
             1) ARGS+=(--acme);;
+            3) ARGS+=(--self-signed);;
             2) read -r -p '证书链绝对路径 [留空使用 certbot 目录]: ' crt </dev/tty
                if [[ -n $crt ]]; then
                    read -r -p '私钥绝对路径: ' key </dev/tty
@@ -567,11 +725,25 @@ main() {
     if [[ ${1-} == _serve ]]; then serve; exit 1; fi
     [[ $(uname -s) == Linux && $EUID == 0 ]] || err '请在 Linux 中使用 root（sudo -i）运行。'
     if [[ ${1-} == deps ]]; then dependencies; return; fi
-    require openssl sha256sum awk od timeout flock stat mktemp readlink cmp
-    init_detect
-    ACTION=${1:-menu}
+    ACTION=${1:-}
+    if [[ -z $ACTION ]]; then
+        if [[ ${0##*/} == anytls ]]; then ACTION=menu
+        elif exists "$META"; then ACTION=status
+        else ACTION=auto; fi
+    fi
     if (($#)); then shift; fi
     ARGS=("$@")
+    if [[ $ACTION == auto || ( $ACTION == install && $# == 0 ) ]]; then
+        if exists "$META"; then ACTION=status
+        else
+            [[ -t 1 ]] && ( : >/dev/tty ) 2>/dev/null || err '安装需要可显示新链接的交互终端。'
+            ensure_auto_deps
+            ACTION=auto
+        fi
+    fi
+    require openssl sha256sum awk od timeout flock stat mktemp readlink cmp
+    init_detect
+    if [[ $ACTION == auto ]]; then auto_args "${ARGS[@]}"; ACTION=install; fi
     if [[ $ACTION == menu ]]; then [[ -t 1 ]] || err '请使用交互终端。'; interactive; fi
     set -- "${ARGS[@]}"
     exec 9>/run/anytls-easy.lock
